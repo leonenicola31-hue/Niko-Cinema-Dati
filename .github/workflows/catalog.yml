@@ -1,0 +1,183 @@
+name: Aggiorna catalogo Niko Cinema
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '21 3,9,15,21 * * *'
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+concurrency:
+  group: niko-cinema-data
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - name: Prepara i dati autorizzati
+        env:
+          TMDB_TOKEN: ${{ secrets.TMDB_TOKEN }}
+          TV_XMLTV_URL: ${{ secrets.TV_XMLTV_URL }}
+          CINEMA_JSON_URL: ${{ secrets.CINEMA_JSON_URL }}
+        run: |
+          mkdir -p public
+          python3 - <<'PY'
+          import concurrent.futures as cf
+          import datetime as dt
+          import gzip, json, os, re, sys, unicodedata, urllib.request, urllib.parse
+          import xml.etree.ElementTree as ET
+          from zoneinfo import ZoneInfo
+          now = dt.datetime.now(dt.timezone.utc)
+          rome = ZoneInfo('Europe/Rome')
+          today = now.astimezone(rome).date()
+          token = os.environ.get('TMDB_TOKEN','').strip()
+          if not token:
+              sys.exit('Impostare il secret TMDB_TOKEN prima di pubblicare il catalogo.')
+          def read(url, headers=None, max_bytes=32_000_000):
+              if urllib.parse.urlparse(url).scheme != 'https':
+                  raise ValueError('URL HTTPS richiesto')
+              request = urllib.request.Request(url, headers={'User-Agent':'NikoCinema/2.0', **(headers or {})})
+              with urllib.request.urlopen(request, timeout=25) as r:
+                  if urllib.parse.urlparse(r.geturl()).scheme != 'https':
+                      raise ValueError('Redirect non HTTPS')
+                  body = r.read(max_bytes + 1)
+                  if len(body)>max_bytes: raise ValueError('Feed troppo grande')
+                  if body.startswith(b'\x1f\x8b'):
+                      import io
+                      with gzip.GzipFile(fileobj=io.BytesIO(body)) as gz:
+                          body = gz.read(max_bytes+1)
+                      if len(body)>max_bytes: raise ValueError('Feed troppo grande')
+                  return body
+          def api(path, **params):
+              params = {'language':'it-IT', **params}
+              headers={'Accept':'application/json'}
+              if len(token)>40: headers['Authorization']='Bearer '+token
+              else: params['api_key']=token
+              try:
+                  return json.loads(read('https://api.themoviedb.org/3'+path+'?'+urllib.parse.urlencode(params),headers,8_000_000))
+              except Exception as e:
+                  raise RuntimeError('Richiesta TMDB non riuscita ('+type(e).__name__+')') from None
+          def safe(value):
+              return value if isinstance(value,str) and urllib.parse.urlparse(value).scheme=='https' else ''
+          def pic(path, size='w500'):
+              return 'https://image.tmdb.org/t/p/'+size+path if isinstance(path,str) and re.fullmatch(r'/[A-Za-z0-9._-]+',path) else ''
+          def score(v):
+              try: return max(3,min(100,round(float(v))))
+              except (ValueError,TypeError,OverflowError): return None
+          def norm(s):
+              return ''.join(x for x in unicodedata.normalize('NFD',str(s).lower().strip()) if not unicodedata.combining(x))
+          def valid_trailer(v):
+              return v if isinstance(v,str) and re.fullmatch(r'[A-Za-z0-9_-]{11}',v) else ''
+          def choose(vs):
+              v=[v for v in vs if v.get('site')=='YouTube' and v.get('type')=='Trailer' and valid_trailer(v.get('key'))]
+              v.sort(key=lambda x:(bool(x.get('official')),x.get('iso_639_1')=='it'),reverse=True)
+              return valid_trailer(v[0]['key']) if v else ''
+          def list_items(path, media, kind, **params):
+              items=[]
+              for page in (1,2):
+                  r=api(path,page=page,**params)
+                  items += [x for x in r.get('results',[]) if not x.get('adult') and x.get('id')]
+                  if page>=r.get('total_pages',1): break
+              return [(x,media,kind) for x in items]
+          def detail(entry):
+              x,media,kind=entry
+              d=api('/'+media+'/'+str(x['id']),append_to_response='videos')
+              if d.get('adult'): return None
+              trailer=choose(d.get('videos',{}).get('results',[]))
+              if not trailer:
+                  try: trailer=choose(api('/'+media+'/'+str(x['id'])+'/videos',language='en-US').get('results',[]))
+                  except RuntimeError: pass
+              release=d.get('release_date') or d.get('first_air_date') or ''
+              votes=d.get('vote_count',x.get('vote_count',0))
+              value=d.get('vote_average',x.get('vote_average'))
+              return {'id':f'tmdb-{media}-{x["id"]}-{kind}','tmdbId':x['id'],'kind':kind,'source':'tmdb','title':d.get('title') or d.get('name') or x.get('title') or x.get('name') or 'Senza titolo','overview':d.get('overview') or '', 'genres':[g['name'] for g in d.get('genres',[]) if g.get('name')],'poster':pic(d.get('poster_path')),'backdrop':pic(d.get('backdrop_path'),'w780'),'year':release[:4],'release':release,'runtime':d.get('runtime') or (d.get('episode_run_time') or [None])[0],'trailer':trailer,'score':score(float(value)*10) if votes and isinstance(value,(int,float)) else None,'votes':votes}
+          try:
+              entries=list_items('/movie/now_playing','movie','catalog',region='IT')+list_items('/movie/upcoming','movie','upcoming',region='IT')+list_items('/tv/popular','tv','series')
+              with cf.ThreadPoolExecutor(max_workers=5) as pool:
+                  items=[m for m in pool.map(detail,entries) if m]
+              if not items: raise RuntimeError('Catalogo vuoto')
+          except Exception as e:
+              sys.exit('Impossibile aggiornare TMDB. Controllare credenziali e disponibilità del servizio; nessun dato pubblicato. '+type(e).__name__)
+          index={}
+          for m in items:
+              if m['kind']=='catalog' or m['kind']=='upcoming':
+                  index.setdefault(norm(m['title']),{})[m['tmdbId']]=m
+          def enrich(m):
+              hits=index.get(norm(m['title']),{})
+              if len(hits)!=1: return m
+              x=next(iter(hits.values()))
+              for k in ('poster','backdrop','overview','genres','trailer','year'):
+                  if not m.get(k): m[k]=x.get(k)
+              if m.get('score') is None and x.get('score') is not None:
+                  m.update(score=x['score'],scoreSource='tmdb',votes=x['votes'])
+              return m
+          def within(d):
+              return today <= d.astimezone(rome).date() <= today+dt.timedelta(days=1)
+          def xml_date(s):
+              try: return dt.datetime.strptime(s.strip(),'%Y%m%d%H%M%S %z')
+              except (ValueError,AttributeError): return None
+          sources={'tmdb':'available','tv':'not_configured','cinema':'not_configured'}
+          feed=os.environ.get('TV_XMLTV_URL','').strip()
+          if feed:
+              try:
+                  root=ET.fromstring(read(feed))
+                  if root.tag!='tv': raise ValueError('XMLTV non valido')
+                  channels={c.get('id'):c.findtext('display-name') or c.get('id') for c in root.findall('channel')}
+                  programmes=[]
+                  for i,p in enumerate(root.findall('programme')):
+                      s,e=xml_date(p.get('start')),xml_date(p.get('stop'))
+                      title=p.findtext('title')
+                      if not s or not e or e<=s or not title or not within(s): continue
+                      ch=p.get('channel')
+                      g=[x.text for x in p.findall('category') if x.text]
+                      rating=p.findtext('star-rating/value') or ''
+                      m=re.fullmatch(r'\s*([\d.]+)\s*/\s*([\d.]+)\s*',rating); value=None
+                      if m and float(m[2])>0: value=score(float(m[1])/float(m[2])*100)
+                      icon=p.find('icon')
+                      data={'id':f'tv-{ch}-{s.isoformat()}-{i}','kind':'tv','source':'xmltv','title':title,'where':channels.get(ch,ch),'overview':p.findtext('desc') or '','genres':g,'poster':safe(icon.get('src')) if icon is not None else '','score':value,'runtime':round((e-s).total_seconds()/60),'start':s.isoformat(),'end':e.isoformat()}
+                      if any(re.search(r'film|cinema|movie',norm(c)) for c in g): data=enrich(data)
+                      programmes.append(data)
+                  items+=programmes[:15000]
+                  sources['tv']='available'
+              except Exception as e:
+                  print('Guida TV non disponibile:',type(e).__name__);sources['tv']='unavailable'
+          feed=os.environ.get('CINEMA_JSON_URL','').strip()
+          if feed:
+              try:
+                  raw=json.loads(read(feed)); rows=raw if isinstance(raw,list) else raw.get('showtimes')
+                  if not isinstance(rows,list): raise ValueError('Formato spettacoli non valido')
+                  shows=[]
+                  for i,x in enumerate(rows):
+                      if not isinstance(x,dict) or not all(isinstance(x.get(k),str) and x[k] for k in ('title','city','cinema','start')): continue
+                      try: s=dt.datetime.fromisoformat(x['start'].replace('Z','+00:00'))
+                      except ValueError: continue
+                      if not s.tzinfo or not within(s): continue
+                      r=x.get('runtime'); r=round(r) if isinstance(r,(int,float)) and 0<r<600 else None
+                      e=None
+                      if x.get('end'):
+                          try:
+                              e=dt.datetime.fromisoformat(x['end'].replace('Z','+00:00'))
+                              if not e.tzinfo or e<=s:e=None
+                          except (ValueError,AttributeError): pass
+                      estimated=e is None and r is not None
+                      if estimated:e=s+dt.timedelta(minutes=r)
+                      data={'id':f'cinema-{i}-{s.isoformat()}','kind':'showtime','source':'cinema-feed','title':x['title'],'where':x['cinema'],'city':x['city'],'address':str(x.get('address') or ''),'overview':str(x.get('overview') or ''),'genres':x['genres'] if isinstance(x.get('genres'),list) else [],'poster':safe(x.get('poster')),'trailer':valid_trailer(x.get('trailer')),'score':score(x.get('score')),'runtime':r,'start':s.isoformat(),'end':e.isoformat() if e else None,'estimated':estimated}
+                      shows.append(enrich(data))
+                  items+=shows[:15000]
+                  sources['cinema']='available'
+              except Exception as e:
+                  print('Guida cinema non disponibile:',type(e).__name__);sources['cinema']='unavailable'
+          data={'version':2,'generatedAt':now.isoformat(),'sources':sources,'items':items}
+          with open('public/catalog.json','w',encoding='utf-8') as f:json.dump(data,f,ensure_ascii=False,separators=(',',':'),allow_nan=False)
+          with open('public/index.html','w',encoding='utf-8') as f:f.write('<!doctype html><html lang="it"><meta charset="utf-8"><title>Niko Cinema · Leone app</title><h1>Niko Cinema · Leone app</h1><p>Servizio dati per Niko Cinema. This product uses the TMDB API but is not endorsed or certified by TMDB.</p></html>')
+          print('Catalogo generato:',len(items),'titoli. Fonti:',sources)
+          PY
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: public
+      - id: deploy
+        uses: actions/deploy-pages@v4
